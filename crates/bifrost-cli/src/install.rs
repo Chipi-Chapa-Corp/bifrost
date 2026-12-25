@@ -32,7 +32,7 @@ pub fn run_install(
     println!("Installed implicit manifest -> {}", imp_dir.join("VkLayer_bifrost_preempt.json").display());
 
     let cfg_path = Config::default_path();
-    let _ = Config::load_or_create(&cfg_path)?;
+    let cfg = Config::load_or_create(&cfg_path)?;
     println!("Config ready -> {}", cfg_path.display());
 
     if install_systemd {
@@ -61,13 +61,9 @@ WantedBy=default.target\n",
         );
         fs::write(systemd_dir.join("bifrostd.service"), service)?;
 
-        let slice = "[Unit]\n\
-Description=Bifrost low-priority guest workloads slice\n\
-\n\
-[Slice]\n\
-CPUWeight=10\n\
-IOWeight=10\n";
-        fs::write(systemd_dir.join("bifrost-guest.slice"), slice)?;
+        let slice = bifrost_core::config::render_guest_slice_unit(&cfg.share);
+        fs::write(systemd_dir.join("bifrost.slice"), slice)?;
+        let _ = fs::remove_file(systemd_dir.join("bifrost-guest.slice"));
         println!("Installed user systemd units -> {}", systemd_dir.display());
         println!("  Run: systemctl --user daemon-reload && systemctl --user enable --now bifrostd");
     }
@@ -81,7 +77,7 @@ IOWeight=10\n";
                     "override",
                     "--user",
                     &format!("--filesystem={}:ro", ldir.display()),
-                    "--filesystem=xdg-run/bifrost:ro",
+                    "--filesystem=xdg-run/bifrost/shm:ro",
                 ])
                 .status()
                 .context("run flatpak override")?;

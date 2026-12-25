@@ -1,5 +1,5 @@
 use crate::mesh::{probe_all_peers, run_job_on_peer, select_best_peer};
-use crate::runner::{start_local_job, stop_local_job};
+use crate::runner::{start_local_job, stop_job};
 use crate::state::AppState;
 use anyhow::{Context, Result};
 use bifrost_core::protocol::{IpcRequest, IpcResponse, JobRecord};
@@ -118,7 +118,7 @@ async fn dispatch(state: Arc<AppState>, req: IpcRequest) -> IpcResponse {
                 },
             }
         }
-        IpcRequest::StopJob { job_id } => match stop_local_job(&state, &job_id).await {
+        IpcRequest::StopJob { job_id } => match stop_job(&state, &job_id, None).await {
             Ok(job) => IpcResponse::Job(job),
             Err(e) => IpcResponse::Error { error: e.to_string() },
         },

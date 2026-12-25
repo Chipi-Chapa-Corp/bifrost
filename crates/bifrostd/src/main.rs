@@ -46,8 +46,12 @@ async fn main() -> Result<()> {
     let sock_path = args.socket.unwrap_or_else(env::socket_path);
 
     let shm = ShmWriter::open_or_create(&shm_path, cfg.governor.force_low_priority)?;
+    let shm_dir = shm_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(env::shm_dir);
     let listen_addr = cfg.listen_addr.clone();
-    let state = AppState::new(cfg, shm);
+    let state = AppState::new(cfg, shm_dir, shm);
 
     info!(
         shm = %shm_path.display(),

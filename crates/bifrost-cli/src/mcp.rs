@@ -193,6 +193,21 @@ fn handle_tool(socket: Option<&Path>, name: &str, args: Value) -> Result<Value> 
             };
             Ok(out)
         }
+        "bifrost_share" => {
+            let cfg = bifrost_core::config::Config::load_or_create(
+                &bifrost_core::config::Config::default_path(),
+            )?;
+            let ts = bifrost_core::tailscale::inspect_tailscale();
+            let (bound, bind_mode) = bifrost_core::tailscale::resolve_bind_addr(&cfg.listen_addr, 7420);
+            Ok(json!({
+                "share": cfg.share,
+                "listen_addr": cfg.listen_addr,
+                "resolved_bind": bound,
+                "bind_mode": bind_mode,
+                "tailscale": ts,
+                "guest_count": cfg.guests.len(),
+            }))
+        }
         other => anyhow::bail!("unknown tool: {other}"),
     }
 }
@@ -267,6 +282,11 @@ fn tool_schemas() -> Value {
                     "gpu": { "type": "boolean" }
                 }
             }
+        },
+        {
+            "name": "bifrost_share",
+            "description": "Inspect this host's configured sharing budget (CPUWeight, max CPUs, max RAM, max VRAM, max disk, max concurrent jobs, GPU toggle) and Tailscale bind status.",
+            "inputSchema": { "type": "object", "properties": {} }
         }
     ])
 }

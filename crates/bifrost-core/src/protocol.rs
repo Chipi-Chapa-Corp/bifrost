@@ -56,6 +56,7 @@ pub enum JobState {
 pub struct JobRecord {
     pub id: String,
     pub node: String,
+    pub owner: String,
     pub command: Vec<String>,
     pub image: Option<String>,
     pub gpu: bool,

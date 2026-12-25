@@ -4,10 +4,13 @@ mod mcp;
 mod ui;
 
 use anyhow::{Result, bail};
-use bifrost_core::config::{Config, PeerConfig};
+use bifrost_core::config::{Config, GuestPolicy, PeerConfig, render_guest_slice_unit};
 use bifrost_core::env;
 use bifrost_core::protocol::{IpcRequest, IpcResponse, RunJobRequest};
 use bifrost_core::shm::GpuMode;
+use bifrost_core::tailscale::{
+    detect_tailscale_ipv4, generate_acl_policy, inspect_tailscale, resolve_bind_addr,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -88,10 +91,25 @@ enum Cmd {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Manage and probe mesh peers
+    /// Manage and probe remote mesh peers you send jobs to
     Peers {
         #[command(subcommand)]
         action: Option<PeersCmd>,
+    },
+    /// Manage per-teammate isolated sandboxes & tokens allowed on THIS host
+    Guests {
+        #[command(subcommand)]
+        action: Option<GuestsCmd>,
+    },
+    /// Configure how much CPU, RAM, VRAM, disk, and jobs THIS host shares with guests
+    Share {
+        #[command(subcommand)]
+        action: Option<ShareCmd>,
+    },
+    /// Inspect, configure, and generate least-privilege Tailscale ACLs for safe P2P mesh
+    Tailscale {
+        #[command(subcommand)]
+        action: Option<TailscaleCmd>,
     },
     /// List or stop running jobs
     Jobs {
@@ -135,7 +153,72 @@ enum PeersCmd {
     Remove {
         name: String,
     },
-    Token,
+}
+
+#[derive(Subcommand, Debug)]
+enum GuestsCmd {
+    List,
+    Add {
+        name: String,
+        #[arg(long, default_value = "docker.io/library/ubuntu:24.04")]
+        image: String,
+        #[arg(long, help = "Allowed image pattern (repeatable, supports trailing *; defaults to --image)")]
+        allow_image: Vec<String>,
+        #[arg(long, help = "Allow this guest container to use host AMD/Vulkan GPU")]
+        gpu: bool,
+        #[arg(long, help = "Allow outbound network inside guest container (default: --network=none)")]
+        network: bool,
+        #[arg(long, default_value_t = 8192)]
+        memory_max_mb: u64,
+        #[arg(long, default_value_t = 10240)]
+        max_disk_mb: u64,
+        #[arg(long, help = "Allow writing outside /workspace and /tmp (default: read-only rootfs)")]
+        writable_rootfs: bool,
+    },
+    Rotate {
+        name: String,
+    },
+    Remove {
+        name: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ShareCmd {
+    Show,
+    Set {
+        #[arg(long, help = "Allow sharing GPU with guests (true/false)")]
+        gpu: Option<bool>,
+        #[arg(long, help = "systemd CPUWeight for bifrost.slice (1..10000; 10 = ~9% under contention)")]
+        cpu_weight: Option<u32>,
+        #[arg(long, help = "Max CPU cores for all guests combined (e.g. 8, 6.5, or 'unlimited')")]
+        max_cpus: Option<String>,
+        #[arg(long, help = "Max RAM for all guests combined (e.g. 16G, 8192M, or 'unlimited')")]
+        max_ram: Option<String>,
+        #[arg(long, help = "Max VRAM for guests via amdgpu dmem.max (e.g. 10G or 'unlimited')")]
+        max_vram: Option<String>,
+        #[arg(long, help = "Protected owner VRAM via amdgpu dmem.low (e.g. 6G or 'unlimited')")]
+        owner_vram_reserve: Option<String>,
+        #[arg(long, help = "Max sandbox disk quota per guest (e.g. 20G, 10240M)")]
+        max_disk: Option<String>,
+        #[arg(long, help = "Max concurrent remote guest jobs")]
+        max_jobs: Option<usize>,
+        #[arg(long, help = "Enforce --read-only container rootfs for guests (true/false)")]
+        read_only_rootfs: Option<bool>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum TailscaleCmd {
+    Status,
+    Setup {
+        #[arg(long, default_value_t = 7420)]
+        port: u16,
+    },
+    Acl {
+        #[arg(long, default_value_t = 7420)]
+        port: u16,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -329,9 +412,227 @@ fn run() -> Result<ExitCode> {
                 }
                 println!("Removed peer {name}");
             }
-            PeersCmd::Token => {
+        },
+        Cmd::Guests { action } => match action.unwrap_or(GuestsCmd::List) {
+            GuestsCmd::List => {
                 let cfg = Config::load_or_create(&Config::default_path())?;
-                println!("{}", cfg.auth_token);
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&cfg.guests)?);
+                } else if cfg.guests.is_empty() {
+                    println!("No guests allowed yet. Add a teammate with `bifrost guests add <name> [--gpu] [--network]`.");
+                } else {
+                    for g in &cfg.guests {
+                        println!(
+                            "{:<14} gpu={:<5} net={:<5} ram={}MiB  image={}  sandbox={}",
+                            g.name,
+                            g.allow_gpu,
+                            g.allow_network,
+                            g.memory_max_mb,
+                            g.default_image,
+                            env::guest_sandbox_dir(&g.name).display()
+                        );
+                    }
+                }
+            }
+            GuestsCmd::Add {
+                name,
+                image,
+                allow_image,
+                gpu,
+                network,
+                memory_max_mb,
+                max_disk_mb,
+                writable_rootfs,
+            } => {
+                let path = Config::default_path();
+                let mut cfg = Config::load_or_create(&path)?;
+                cfg.guests.retain(|g| g.name != name);
+                let mut policy = GuestPolicy::new(
+                    name.clone(),
+                    image,
+                    allow_image,
+                    gpu,
+                    network,
+                    memory_max_mb,
+                    max_disk_mb,
+                );
+                policy.read_only_rootfs = !writable_rootfs;
+                let token = policy.token.clone();
+                let node = cfg.node_name.clone();
+                let port = cfg.listen_addr.rsplit(':').next().unwrap_or("7420").to_string();
+                let host_ip = detect_tailscale_ipv4()
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_else(|| "<your-tailscale-ip>".into());
+                cfg.guests.push(policy);
+                cfg.save(&path)?;
+                std::fs::create_dir_all(env::guest_sandbox_dir(&name))?;
+                println!("Added isolated guest '{name}' (restart bifrostd to reload)");
+                println!("  token:   {token}");
+                println!("  sandbox: {}", env::guest_sandbox_dir(&name).display());
+                println!("  teammate command:");
+                println!("    bifrost peers add {node} http://{host_ip}:{port} {token}");
+            }
+            GuestsCmd::Rotate { name } => {
+                let path = Config::default_path();
+                let mut cfg = Config::load_or_create(&path)?;
+                let Some(g) = cfg.guests.iter_mut().find(|g| g.name == name) else {
+                    bail!("guest not found: {name}");
+                };
+                g.token = format!("bfg_{}", uuid::Uuid::new_v4().simple());
+                let new_tok = g.token.clone();
+                cfg.save(&path)?;
+                println!("Rotated token for '{name}' (restart bifrostd to reload):");
+                println!("  {new_tok}");
+            }
+            GuestsCmd::Remove { name } => {
+                let path = Config::default_path();
+                let mut cfg = Config::load_or_create(&path)?;
+                let before = cfg.guests.len();
+                cfg.guests.retain(|g| g.name != name);
+                cfg.save(&path)?;
+                if cfg.guests.len() == before {
+                    bail!("guest not found: {name}");
+                }
+                println!("Removed guest '{name}' (restart bifrostd to reload)");
+            }
+        },
+        Cmd::Share { action } => match action.unwrap_or(ShareCmd::Show) {
+            ShareCmd::Show => {
+                let cfg = Config::load_or_create(&Config::default_path())?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&cfg.share)?);
+                } else {
+                    let s = &cfg.share;
+                    println!("\x1b[1mbifrost share limits\x1b[0m  (node={})", cfg.node_name);
+                    println!("  GPU sharing:        {}", if s.allow_gpu { "on" } else { "off" });
+                    println!(
+                        "  CPU scheduling:     {}",
+                        if s.cpu_idle {
+                            "SCHED_IDLE (cpu.idle=1, yields ~90%+ to owner)".into()
+                        } else {
+                            format!("CPUWeight={} (~{:.1}% vs owner 100)", s.cpu_weight, 100.0 * s.cpu_weight as f64 / (100.0 + s.cpu_weight as f64))
+                        }
+                    );
+                    println!("  Max CPUs:           {}", s.max_cpus.map(|c| format!("{c:.1} cores")).unwrap_or_else(|| "unlimited (idle-only burst)".into()));
+                    println!("  Max RAM (slice):    {}", s.max_ram_mb.map(|m| format!("{m} MiB")).unwrap_or_else(|| "unlimited".into()));
+                    println!("  Max VRAM (dmem):    {}", s.max_vram_mb.map(|m| format!("{m} MiB")).unwrap_or_else(|| format!("{:.0}% of VRAM", cfg.cgroup.guest_vram_max_ratio * 100.0)));
+                    println!("  Owner VRAM reserve: {}", s.owner_vram_reserve_mb.map(|m| format!("{m} MiB")).unwrap_or_else(|| format!("{:.0}% of VRAM", cfg.cgroup.owner_vram_low_ratio * 100.0)));
+                    println!("  Max disk / guest:   {} MiB", s.max_disk_mb);
+                    println!("  Max concurrent jobs: {}", s.max_concurrent_jobs);
+                    println!("  Read-only rootfs:   {}", s.read_only_rootfs);
+                }
+            }
+            ShareCmd::Set {
+                gpu,
+                cpu_weight,
+                max_cpus,
+                max_ram,
+                max_vram,
+                owner_vram_reserve,
+                max_disk,
+                max_jobs,
+                read_only_rootfs,
+            } => {
+                let path = Config::default_path();
+                let mut cfg = Config::load_or_create(&path)?;
+                if let Some(v) = gpu {
+                    cfg.share.allow_gpu = v;
+                }
+                if let Some(v) = cpu_weight {
+                    cfg.share.cpu_idle = false;
+                    cfg.share.cpu_weight = v.clamp(1, 10000);
+                    cfg.cgroup.guest_cpu_weight = cfg.share.cpu_weight;
+                }
+                if let Some(s) = max_cpus {
+                    cfg.share.max_cpus = parse_opt_f32(&s)?;
+                }
+                if let Some(s) = max_ram {
+                    cfg.share.max_ram_mb = parse_opt_size_mb(&s)?;
+                }
+                if let Some(s) = max_vram {
+                    cfg.share.max_vram_mb = parse_opt_size_mb(&s)?;
+                }
+                if let Some(s) = owner_vram_reserve {
+                    cfg.share.owner_vram_reserve_mb = parse_opt_size_mb(&s)?;
+                }
+                if let Some(s) = max_disk {
+                    cfg.share.max_disk_mb = parse_size_mb(&s)?;
+                }
+                if let Some(v) = max_jobs {
+                    cfg.share.max_concurrent_jobs = v;
+                }
+                if let Some(v) = read_only_rootfs {
+                    cfg.share.read_only_rootfs = v;
+                }
+                cfg.save(&path)?;
+
+                let slice_path = env::home_dir().join(".config/systemd/user/bifrost.slice");
+                if let Some(parent) = slice_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&slice_path, render_guest_slice_unit(&cfg.share))?;
+                let _ = Command::new("systemctl")
+                    .args(["--user", "daemon-reload"])
+                    .status();
+                println!("Updated share limits in {} and reloaded {}", path.display(), slice_path.display());
+                println!("  Restart bifrostd to apply live daemon caps (`systemctl --user restart bifrostd`).");
+            }
+        },
+        Cmd::Tailscale { action } => match action.unwrap_or(TailscaleCmd::Status) {
+            TailscaleCmd::Status => {
+                let cfg = Config::load_or_create(&Config::default_path())?;
+                let ts = inspect_tailscale();
+                let (bound, mode) = resolve_bind_addr(&cfg.listen_addr, 7420);
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "tailscale": ts,
+                            "configured_listen": cfg.listen_addr,
+                            "resolved_bind": bound,
+                            "bind_mode": mode
+                        }))?
+                    );
+                } else {
+                    println!("\x1b[1mbifrost tailscale\x1b[0m");
+                    println!("  CLI installed: {}", ts.cli_installed);
+                    println!("  Tailscale IP:  {}", ts.interface_ipv4.as_deref().unwrap_or("not active"));
+                    if let Some(dns) = ts.dns_name {
+                        println!("  MagicDNS:      {dns}");
+                    }
+                    println!("  Listen config: {} -> {} ({mode})", cfg.listen_addr, bound);
+                    if mode == "all-interfaces" {
+                        println!("  \x1b[33mwarning:\x1b[0m listening on 0.0.0.0! Run `bifrost tailscale setup` to restrict to Tailscale only.");
+                    }
+                }
+            }
+            TailscaleCmd::Setup { port } => {
+                let path = Config::default_path();
+                let mut cfg = Config::load_or_create(&path)?;
+                cfg.listen_addr = format!("tailscale:{port}");
+                cfg.save(&path)?;
+                let ts = inspect_tailscale();
+                println!("Configured listen_addr = \"tailscale:{port}\" in {}", path.display());
+                if let Some(ip) = ts.interface_ipv4 {
+                    println!("  Detected Tailscale IPv4: {ip} (bifrostd will bind ONLY to {ip}:{port})");
+                } else {
+                    println!("  Tailscale is not active yet — bifrostd will safely stay on 127.0.0.1:{port} until Tailscale is up.");
+                    if env::is_atomic_fedora() {
+                        println!("\n  Atomic Fedora Tailscale quickstart:");
+                        println!("    1. curl -fsSL https://pkgs.tailscale.com/stable/fedora/tailscale.repo | sudo tee /etc/yum.repos.d/tailscale.repo");
+                        println!("    2. rpm-ostree install tailscale && systemctl reboot");
+                        println!("    3. sudo systemctl enable --now tailscaled && sudo tailscale up --advertise-tags=tag:bifrost");
+                    } else {
+                        println!("\n  Linux Tailscale quickstart:");
+                        println!("    curl -fsSL https://tailscale.com/install.sh | sh");
+                        println!("    sudo tailscale up --advertise-tags=tag:bifrost");
+                    }
+                }
+                println!("\n  Least-privilege Tailscale ACL (paste in Admin Console -> Access Controls):");
+                println!("{}", generate_acl_policy(port));
+            }
+            TailscaleCmd::Acl { port } => {
+                println!("{}", generate_acl_policy(port));
             }
         },
         Cmd::Jobs { action } => match action.unwrap_or(JobsCmd::List) {
@@ -427,7 +728,7 @@ fn exec_wrap(cpu_weight: u32, memory_max_mb: Option<u64>, command: &[String]) ->
         c.arg("--user")
             .arg("--scope")
             .arg("--quiet")
-            .arg("--slice=bifrost-guest.slice")
+            .arg("--slice=bifrost.slice")
             .arg("-p")
             .arg(format!("CPUWeight={cpu_weight}"));
         if let Some(mem) = memory_max_mb {
@@ -464,15 +765,45 @@ fn parse_duration_sec(s: &str) -> Result<u64> {
     Ok(s.parse::<u64>()?)
 }
 
+fn parse_size_mb(s: &str) -> Result<u64> {
+    let up = s.trim().to_ascii_uppercase();
+    if let Some(v) = up.strip_suffix("GIB").or_else(|| up.strip_suffix("GB")).or_else(|| up.strip_suffix('G')) {
+        return Ok((v.parse::<f64>()? * 1024.0).round() as u64);
+    }
+    if let Some(v) = up.strip_suffix("MIB").or_else(|| up.strip_suffix("MB")).or_else(|| up.strip_suffix('M')) {
+        return Ok(v.parse::<u64>()?);
+    }
+    Ok(up.parse::<u64>()?)
+}
+
+fn parse_opt_size_mb(s: &str) -> Result<Option<u64>> {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("unlimited") || t.eq_ignore_ascii_case("none") || t == "0" {
+        return Ok(None);
+    }
+    Ok(Some(parse_size_mb(t)?))
+}
+
+fn parse_opt_f32(s: &str) -> Result<Option<f32>> {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("unlimited") || t.eq_ignore_ascii_case("none") || t == "0" {
+        return Ok(None);
+    }
+    Ok(Some(t.parse::<f32>()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_durations() {
+    fn parses_durations_and_sizes() {
         assert_eq!(parse_duration_sec("45s").unwrap(), 45);
         assert_eq!(parse_duration_sec("30m").unwrap(), 1800);
         assert_eq!(parse_duration_sec("2h").unwrap(), 7200);
         assert_eq!(parse_duration_sec("120").unwrap(), 120);
+        assert_eq!(parse_size_mb("16G").unwrap(), 16384);
+        assert_eq!(parse_size_mb("2048M").unwrap(), 2048);
+        assert_eq!(parse_opt_size_mb("unlimited").unwrap(), None);
     }
 }

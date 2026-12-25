@@ -30,13 +30,25 @@ pub fn runtime_dir() -> PathBuf {
     PathBuf::from(format!("/run/user/{uid}/bifrost"))
 }
 
+pub fn shm_dir() -> PathBuf {
+    runtime_dir().join("shm")
+}
+
 pub fn shm_path() -> PathBuf {
     if let Ok(p) = std::env::var("BIFROST_SHM")
         && !p.is_empty()
     {
         return PathBuf::from(p);
     }
-    runtime_dir().join("control.shm")
+    shm_dir().join("control.shm")
+}
+
+pub fn sandboxes_dir() -> PathBuf {
+    home_dir().join(".local").join("share").join("bifrost").join("sandboxes")
+}
+
+pub fn guest_sandbox_dir(guest_name: &str) -> PathBuf {
+    sandboxes_dir().join(guest_name)
 }
 
 pub fn socket_path() -> PathBuf {
@@ -113,23 +125,26 @@ pub fn detect_environment() -> HostEnvironment {
 }
 
 pub fn container_flags(gpu: bool) -> Vec<String> {
-    let rdir = runtime_dir();
-    let ldir = layer_dir();
-    let mut flags = vec![
-        "-v".into(),
-        format!("{}:/run/bifrost/shm:ro,z", rdir.display()),
-        "-v".into(),
-        format!("{}:/run/bifrost/layer:ro,z", ldir.display()),
-        "-e".into(),
-        "BIFROST_PREEMPT=1".into(),
-        "-e".into(),
-        "BIFROST_SHM=/run/bifrost/shm/control.shm".into(),
-        "-e".into(),
-        "VK_ADD_IMPLICIT_LAYER_PATH=/run/bifrost/layer".into(),
-    ];
+    container_flags_with_dirs(gpu, &shm_dir(), &layer_dir())
+}
+
+pub fn container_flags_with_dirs(gpu: bool, sdir: &Path, ldir: &Path) -> Vec<String> {
+    let mut flags = vec!["--cgroup-parent=bifrost.slice".into()];
     if gpu {
-        flags.push("--device".into());
-        flags.push("/dev/dri".into());
+        flags.extend([
+            "-v".into(),
+            format!("{}:/run/bifrost/shm:ro,z", sdir.display()),
+            "-v".into(),
+            format!("{}:/run/bifrost/layer:ro,z", ldir.display()),
+            "-e".into(),
+            "BIFROST_PREEMPT=1".into(),
+            "-e".into(),
+            "BIFROST_SHM=/run/bifrost/shm/control.shm".into(),
+            "-e".into(),
+            "VK_ADD_IMPLICIT_LAYER_PATH=/run/bifrost/layer".into(),
+            "--device".into(),
+            "/dev/dri".into(),
+        ]);
         if Path::new("/dev/kfd").exists() {
             flags.push("--device".into());
             flags.push("/dev/kfd".into());
@@ -139,11 +154,11 @@ pub fn container_flags(gpu: bool) -> Vec<String> {
 }
 
 pub fn flatpak_flags() -> Vec<String> {
-    let rdir = runtime_dir();
+    let sdir = shm_dir();
     let ldir = layer_dir();
     vec![
         format!("--filesystem={}:ro", ldir.display()),
-        format!("--filesystem={}:ro", rdir.display()),
+        format!("--filesystem={}:ro", sdir.display()),
         "--env=BIFROST_PREEMPT=1".into(),
         format!("--env=BIFROST_SHM={}", shm_path().display()),
         format!("--env=VK_ADD_IMPLICIT_LAYER_PATH={}", ldir.display()),

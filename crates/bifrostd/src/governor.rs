@@ -38,11 +38,24 @@ pub async fn run_governor(state: Arc<AppState>) {
         let clients = scan_gpu_clients(&cfg.cgroup.guest_slice);
         let cgroup = inspect_cgroups(&cfg.cgroup.guest_slice);
 
+        if cgroup.guest_slice_exists {
+            let idle_val = if cfg.share.cpu_idle { "1\n" } else { "0\n" };
+            let _ = std::fs::write(Path::new(&cgroup.guest_slice_path).join("cpu.idle"), idle_val);
+        }
+
         if !dmem_applied && cgroup.user_slice_has_dmem && cgroup.guest_slice_exists
             && let Some(region) = primary_vram_region()
         {
-            let max_bytes = (region.capacity_bytes as f64 * cfg.cgroup.guest_vram_max_ratio) as u64;
-            let low_bytes = (region.capacity_bytes as f64 * cfg.cgroup.owner_vram_low_ratio) as u64;
+            let max_bytes = cfg
+                .share
+                .max_vram_mb
+                .map(|mb| (mb * 1024 * 1024).min(region.capacity_bytes))
+                .unwrap_or_else(|| (region.capacity_bytes as f64 * cfg.cgroup.guest_vram_max_ratio) as u64);
+            let low_bytes = cfg
+                .share
+                .owner_vram_reserve_mb
+                .map(|mb| (mb * 1024 * 1024).min(region.capacity_bytes))
+                .unwrap_or_else(|| (region.capacity_bytes as f64 * cfg.cgroup.owner_vram_low_ratio) as u64);
             let _ = write_dmem_limit(Path::new(&cgroup.guest_slice_path), "dmem.max", &region.name, max_bytes);
             let _ = write_dmem_limit(Path::new(&cgroup.user_slice_path), "dmem.low", &region.name, low_bytes);
             dmem_applied = true;

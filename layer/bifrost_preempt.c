@@ -103,7 +103,7 @@ static void init_shm_once(void) {
     const char *xdg = getenv("XDG_RUNTIME_DIR");
     if (xdg && xdg[0] != '\0') {
         char buf[512];
-        int n = snprintf(buf, sizeof(buf), "%s/bifrost/control.shm", xdg);
+        int n = snprintf(buf, sizeof(buf), "%s/bifrost/shm/control.shm", xdg);
         if (n > 0 && (size_t)n < sizeof(buf)) {
             if (try_map_shm_path(buf)) {
                 return;
@@ -111,7 +111,7 @@ static void init_shm_once(void) {
         }
     }
     char fallback[128];
-    int n = snprintf(fallback, sizeof(fallback), "/run/user/%u/bifrost/control.shm", (unsigned)getuid());
+    int n = snprintf(fallback, sizeof(fallback), "/run/user/%u/bifrost/shm/control.shm", (unsigned)getuid());
     if (n > 0 && (size_t)n < sizeof(fallback)) {
         try_map_shm_path(fallback);
     }

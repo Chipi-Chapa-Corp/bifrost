@@ -7,6 +7,7 @@ use bifrost_core::telemetry::{
     compute_cpu_telemetry, read_cpu_times, read_gpus, read_memory_telemetry, scan_gpu_clients,
 };
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
@@ -18,6 +19,7 @@ pub struct RunningJob {
 
 pub struct AppState {
     pub config: RwLock<Config>,
+    pub shm_dir: PathBuf,
     pub shm: ShmWriter,
     pub policy: RwLock<ControlPolicy>,
     pub status: RwLock<NodeStatus>,
@@ -25,7 +27,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(config: Config, shm: ShmWriter) -> Arc<Self> {
+    pub fn new(config: Config, shm_dir: PathBuf, shm: ShmWriter) -> Arc<Self> {
         let initial_shm = shm.snapshot();
         let cgroup = inspect_cgroups(&config.cgroup.guest_slice);
         let cpu = compute_cpu_telemetry(None, read_cpu_times());
@@ -51,6 +53,7 @@ impl AppState {
 
         Arc::new(Self {
             config: RwLock::new(config),
+            shm_dir,
             shm,
             policy: RwLock::new(ControlPolicy::Auto),
             status: RwLock::new(status),

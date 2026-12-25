@@ -162,7 +162,7 @@ pub fn print_jobs(jobs: &[JobRecord]) {
         println!("{DIM}No jobs recorded.{RESET}");
         return;
     }
-    println!("{BOLD}{:<16} {:<12} {:<10} {:<5} {}{RESET}", "JOB ID", "NODE", "STATE", "GPU", "COMMAND");
+    println!("{BOLD}{:<16} {:<10} {:<10} {:<10} {:<5} {}{RESET}", "JOB ID", "NODE", "OWNER", "STATE", "GPU", "COMMAND");
     for j in jobs {
         let st = match j.state {
             JobState::Running => format!("{CYAN}running{RESET}"),
@@ -171,9 +171,10 @@ pub fn print_jobs(jobs: &[JobRecord]) {
             JobState::Stopped => format!("{YELLOW}stopped{RESET}"),
         };
         println!(
-            "{:<16} {:<12} {:<19} {:<5} {}",
+            "{:<16} {:<10} {:<10} {:<19} {:<5} {}",
             j.id,
             j.node,
+            j.owner,
             st,
             if j.gpu { "yes" } else { "no" },
             j.command.join(" ")
