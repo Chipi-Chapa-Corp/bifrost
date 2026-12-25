@@ -1,0 +1,22 @@
+{
+  "file_format_version": "1.1.2",
+  "layer": {
+    "name": "VK_LAYER_BIFROST_preempt",
+    "type": "GLOBAL",
+    "library_path": "@LIBRARY_PATH@",
+    "api_version": "1.4.304",
+    "implementation_version": "1",
+    "description": "Bifrost AMD/Vulkan GPU priority and zero-deadlock preemption layer",
+    "functions": {
+      "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion",
+      "vkGetInstanceProcAddr": "vkGetInstanceProcAddr",
+      "vkGetDeviceProcAddr": "vkGetDeviceProcAddr"
+    },
+    "enable_environment": {
+      "BIFROST_PREEMPT": "1"
+    },
+    "disable_environment": {
+      "BIFROST_DISABLE": "1"
+    }
+  }
+}

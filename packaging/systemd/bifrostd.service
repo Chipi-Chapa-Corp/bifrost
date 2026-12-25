@@ -1,0 +1,11 @@
+[Unit]
+Description=Bifrost GPU preemption governor & P2P mesh daemon
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/bifrostd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

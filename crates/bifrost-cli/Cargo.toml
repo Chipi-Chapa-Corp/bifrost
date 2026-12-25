@@ -1,0 +1,17 @@
+[package]
+name = "bifrost-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bifrost"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bifrost-core = { path = "../bifrost-core" }
+clap.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

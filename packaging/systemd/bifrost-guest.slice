@@ -1,0 +1,6 @@
+[Unit]
+Description=Bifrost low-priority guest workloads slice
+
+[Slice]
+CPUWeight=10
+IOWeight=10
